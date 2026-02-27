@@ -1,0 +1,15 @@
+psycopg2-binary
+psycopg2
+fastapi
+uvicorn
+python-dotenv
+boto3
+botocore
+pydantic
+python-multipart
+sqlalchemy
+langchain
+langchain-openai
+httpx
+pytest
+typing-extensions
