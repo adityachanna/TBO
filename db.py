@@ -355,6 +355,46 @@ def get_user_by_phone(phone_number: str) -> dict | None:
             return dict(row) if row else None
 
 
+def get_persona(user_id: str) -> str | None:
+    """Return users.user_persona for user_id, or None if not found/empty."""
+    with get_db_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT user_persona
+                FROM public.users
+                WHERE user_id = %s
+                """,
+                (user_id,),
+            )
+            row = cur.fetchone()
+
+    if not row:
+        return None
+
+    value = row.get("user_persona")
+    if value is None:
+        return None
+    return str(value).strip() or None
+
+
+def update_persona(user_id: str, persona_markdown: str) -> None:
+    """Persist a generated markdown persona into users.user_persona."""
+    with get_db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE public.users
+                SET user_persona = %s
+                WHERE user_id = %s
+                """,
+                (persona_markdown, user_id),
+            )
+            if cur.rowcount == 0:
+                raise RuntimeError(f"No user found for user_id '{user_id}' while updating persona.")
+        conn.commit()
+
+
 def get_chat_by_id(chat_id: str) -> dict | None:
     """Return a chat row by chat_id, or None if not found."""
     with get_db_conn() as conn:

@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException, UploadFile, File
+from fastapi import FastAPI, HTTPException, UploadFile, File, BackgroundTasks
 from pydantic import BaseModel
 import boto3
 import os
@@ -31,6 +31,7 @@ from db import (
     insert_chat_upload,
 )
 from agent import run_persistent_chat
+from update_persona import generate_persona_markdown
 
 # Configure logging
 logging.basicConfig(
@@ -63,6 +64,26 @@ logger.info("S3 client initialized successfully")
 BUCKET = os.getenv("BUCKET_NAME")
 PUBLIC_URL = os.getenv("PUBLIC_URL")
 logger.info(f"S3 Bucket: {BUCKET}, Public URL configured: {PUBLIC_URL is not None}")
+
+
+def _refresh_persona_background(user_id: str, chat_id: str) -> None:
+    """Generate and persist user persona markdown without blocking chat response."""
+    try:
+        result = generate_persona_markdown(user_id=user_id, chat_id=chat_id)
+        logger.info(
+            "Persona updated in background for user_id=%s chat_id=%s uploads_used=%s",
+            user_id,
+            chat_id,
+            result.get("uploads_used", 0),
+        )
+    except Exception as exc:
+        logger.error(
+            "Background persona update failed for user_id=%s chat_id=%s: %s",
+            user_id,
+            chat_id,
+            exc,
+            exc_info=True,
+        )
 
 
 # ── Chat creation ────────────────────────────────────────────────────────────
@@ -440,6 +461,12 @@ class ChatFlowRequest(BaseModel):
     """Single-call flow: optional upload processing + chat turn."""
     message: str
     process_pending_uploads: bool = True
+    update_persona: bool = False
+
+
+class PersonaUpdateRequest(BaseModel):
+    """Optional controls for manual persona regeneration."""
+    upload_limit: int | None = None
 
 
 class CancelRequest(BaseModel):
@@ -510,7 +537,7 @@ def chat_message(chat_id: str, body: ChatMessageRequest):
 
 
 @app.post("/chat-flow/{chat_id}", status_code=200)
-def chat_flow(chat_id: str, body: ChatFlowRequest):
+def chat_flow(chat_id: str, body: ChatFlowRequest, background_tasks: BackgroundTasks):
     """
     One-call orchestration route.
 
@@ -526,6 +553,7 @@ def chat_flow(chat_id: str, body: ChatFlowRequest):
 
     logger.info(
         f"POST /chat-flow/{chat_id} - process_pending_uploads={body.process_pending_uploads}, "
+        f"update_persona={body.update_persona}, "
         f"message length={len(user_message)}"
     )
 
@@ -592,6 +620,9 @@ def chat_flow(chat_id: str, body: ChatFlowRequest):
                 status_code=502,
                 detail="Agent completed but structured_requirement was not persisted.",
             )
+
+        if body.update_persona:
+            background_tasks.add_task(_refresh_persona_background, user_id, chat_id)
     except HTTPException:
         raise
     except ValueError as exc:
@@ -607,7 +638,47 @@ def chat_flow(chat_id: str, body: ChatFlowRequest):
         "processed_uploads": len(processing_results),
         "processing_results": processing_results,
         "context_keys": list(context_preview.keys()),
+        "persona_update_scheduled": body.update_persona,
         "chat": chat_result,
+    }
+
+
+@app.post("/persona/update/{chat_id}", status_code=200)
+def update_persona_route(chat_id: str, body: PersonaUpdateRequest = PersonaUpdateRequest()):
+    """
+    Regenerate and persist user persona markdown for a chat.
+
+    Resolves user_id from public.chats and uses recent completed uploads + old persona.
+    """
+    logger.info(
+        "POST /persona/update/%s - upload_limit=%s",
+        chat_id,
+        body.upload_limit,
+    )
+
+    chat = get_chat_by_id(chat_id)
+    if not chat:
+        raise HTTPException(status_code=404, detail=f"No chat found with chat_id '{chat_id}'.")
+
+    user_id = str(chat["user_id"])
+
+    try:
+        result = generate_persona_markdown(
+            user_id=user_id,
+            chat_id=chat_id,
+            upload_limit=body.upload_limit,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+    except Exception as exc:
+        logger.error("Persona update route failed: %s", exc, exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Persona update error: {exc}")
+
+    return {
+        "chat_id": chat_id,
+        "user_id": user_id,
+        "uploads_used": result.get("uploads_used", 0),
+        "persona_markdown": result.get("persona_markdown", ""),
     }
 
 
