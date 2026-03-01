@@ -470,9 +470,19 @@ class PersonaUpdateRequest(BaseModel):
 
 
 class CancelRequest(BaseModel):
-    booking_id: str
+    provider_booking_id: str
     cancellation_type: str
     selected_item_ids: list[str] | None = None
+    selected_days: list[int] | None = None
+
+
+class CancelByProviderPathRequest(BaseModel):
+    cancellation_type: str
+    selected_days: list[int] | None = None
+
+
+class RefundRequest(BaseModel):
+    cancellation_id: str
 
 
 class SeedPricingRequest(BaseModel):
@@ -727,23 +737,43 @@ def disrupt_random_booking_endpoint():
     return disrupt_random_booking()
 
 
-@app.get("/cancellation/{booking_id}")
-def get_cancellation_details_endpoint(booking_id: str):
-    return get_cancellation_details(booking_id)
+@app.get("/cancellation/{provider_booking_id}")
+def get_cancellation_details_endpoint(provider_booking_id: str):
+    return get_cancellation_details(provider_booking_id)
 
 
-@app.get("/booking-pricing/{booking_id}")
-def get_booking_pricing_endpoint(booking_id: str):
-    return get_booking_pricing(booking_id)
+@app.get("/booking-pricing/{provider_booking_id}")
+def get_booking_pricing_endpoint(provider_booking_id: str):
+    return get_booking_pricing(provider_booking_id)
+
+
+@app.post("/cancellation/cancel/{provider_booking_id}")
+def cancel_trip_endpoint(provider_booking_id: str, req: CancelByProviderPathRequest):
+    return cancel_trip(
+        provider_booking_id,
+        req.cancellation_type,
+        None,
+        req.selected_days,
+    )
+
+
+@app.post("/refund/process")
+def process_refund_endpoint(req: RefundRequest):
+    return process_refund(req.cancellation_id)
 
 
 @app.post("/cancel")
-def cancel_trip_endpoint(req: CancelRequest):
-    return cancel_trip(req.booking_id, req.cancellation_type, req.selected_item_ids)
+def cancel_trip_endpoint_legacy(req: CancelRequest):
+    return cancel_trip(
+        req.provider_booking_id,
+        req.cancellation_type,
+        req.selected_item_ids,
+        req.selected_days,
+    )
 
 
 @app.post("/process-refund/{cancellation_id}")
-def process_refund_endpoint(cancellation_id: str):
+def process_refund_endpoint_legacy(cancellation_id: str):
     return process_refund(cancellation_id)
 
 
@@ -757,6 +787,6 @@ def setup_cancellation_schema_endpoint():
     return initialize_cancellation_schema()
 
 
-@app.post("/booking-pricing/seed/{booking_id}")
-def seed_booking_pricing_endpoint(booking_id: str, body: SeedPricingRequest = SeedPricingRequest()):
-    return seed_booking_pricing(booking_id, overwrite=body.overwrite)
+@app.post("/booking-pricing/seed/{provider_booking_id}")
+def seed_booking_pricing_endpoint(provider_booking_id: str, body: SeedPricingRequest = SeedPricingRequest()):
+    return seed_booking_pricing(provider_booking_id, overwrite=body.overwrite)

@@ -68,7 +68,7 @@ Run once (adds required money/item columns):
 - `POST /cancellation/setup-schema`
 
 Seed fake itemized booking pricing for testing:
-- `POST /booking-pricing/seed/{booking_id}`
+- `POST /booking-pricing/seed/{provider_booking_id}`
 - body:
 
 ```json
@@ -78,35 +78,53 @@ Seed fake itemized booking pricing for testing:
 ```
 
 Get booking + cancellation details:
-- `GET /cancellation/{booking_id}`
+- `GET /cancellation/{provider_booking_id}`
 
 Get clean itemized pricing view (active vs cancelled):
-- `GET /booking-pricing/{booking_id}`
+- `GET /booking-pricing/{provider_booking_id}`
 
-Cancel selected items (partial = 20% penalty):
-- `POST /cancel`
+Cancel selected items from `bookings.pricing_breakdown` (partial = 20% penalty):
+- `POST /cancellation/cancel/{provider_booking_id}`
 - body:
 
 ```json
 {
-	"booking_id": "<booking-uuid>",
+	"cancellation_type": "partial",
+	"selected_days": [2, 3]
+}
+```
+
+Alternative partial payload for itemized rows:
+
+```json
+{
 	"cancellation_type": "partial",
 	"selected_item_ids": ["<item-id-1>", "<item-id-2>"]
 }
 ```
 
 Cancel all remaining active items (full = 30% penalty):
-- `POST /cancel`
+- `POST /cancellation/cancel/{provider_booking_id}`
 - body:
 
 ```json
 {
-	"booking_id": "<booking-uuid>",
 	"cancellation_type": "full"
 }
 ```
 
-Process refund:
+Process refund (uses cancellation row + booking `pricing_breakdown` items):
+- `POST /refund/process`
+- body:
+
+```json
+{
+	"cancellation_id": "<cancellation-uuid>"
+}
+```
+
+Legacy compatibility routes still available:
+- `POST /cancel` (expects `provider_booking_id` in body)
 - `POST /process-refund/{cancellation_id}`
 
 ## Core Flow (Single Request)
