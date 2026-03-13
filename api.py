@@ -7,7 +7,7 @@ import logging
 from dotenv import load_dotenv
 from botocore.exceptions import NoCredentialsError, ClientError
 from pathlib import Path
-from analyser import process_chat_uploads
+from analyser import process_chat_uploads, analyze_youtube, PROMPTS
 from app import (
     cancel_trip,
     disrupt_random_booking,
@@ -29,6 +29,15 @@ from db import (
     get_chat_by_id,
     create_chat,
     insert_chat_upload,
+    # organizations
+    create_organization,
+    get_organization_by_id,
+    get_brand_guidelines,
+    update_brand_guidelines,
+    # agents
+    create_agent,
+    get_agent_by_id,
+    get_agents_by_org,
 )
 from agent import run_persistent_chat
 from update_persona import generate_persona_markdown
@@ -253,25 +262,25 @@ def generate_upload_url(req: UploadRequest):
     }
 
 
-# ─── Direct file upload (debug route, for testing only) ─────────────────────
+# ─── Direct file upload ────────────────────────────────────────────────────
 
 @app.post("/upload-file/{chat_id}", status_code=201)
 async def upload_file_direct(chat_id: str, file: UploadFile = File(...)):
     """
-    Upload a file directly to object storage and register it in chat_uploads.
+    Upload a file directly to object storage, register it in chat_uploads,
+    and immediately trigger extraction via the analyser pipeline.
 
-    This endpoint is useful for debugging — it skips the presigned URL step
-    and uploads the file directly from the request payload.
+    The response is returned only after extraction completes (synchronous).
 
     Args:
         chat_id: UUID of the chat this file belongs to
         file:    multipart file upload
 
     Returns:
-        upload_id, fileUrl, extraction_status, and extracted_at
+        upload_id, fileUrl, status="extraction_complete", extraction results
     """
     logger.debug(f"POST /upload-file/{chat_id} - filename: {file.filename}, content_type: {file.content_type}")
-    
+
     if not BUCKET or not PUBLIC_URL:
         logger.error("Bucket or PUBLIC_URL not configured for direct upload")
         raise HTTPException(
@@ -295,12 +304,10 @@ async def upload_file_direct(chat_id: str, file: UploadFile = File(...)):
     logger.info(f"Starting direct file upload - chat_id: {chat_id}, unique_filename: {unique_filename}")
 
     try:
-        # Read file bytes
         logger.debug(f"Reading file bytes for {file.filename}")
         file_bytes = await file.read()
         logger.info(f"File read successfully - size: {len(file_bytes)} bytes")
 
-        # Upload to S3
         logger.debug(f"Uploading to S3 - Bucket: {BUCKET}, Key: {unique_filename}")
         s3.put_object(
             Bucket=BUCKET,
@@ -308,18 +315,18 @@ async def upload_file_direct(chat_id: str, file: UploadFile = File(...)):
             Body=file_bytes,
             ContentType=file.content_type,
         )
-        logger.info(f"File uploaded to S3 successfully")
+        logger.info("File uploaded to S3 successfully")
 
         file_url = f"{PUBLIC_URL}/{unique_filename}"
 
-        # Register in chat_uploads
         logger.info(f"Registering uploaded file in database - chat_id: {chat_id}")
         upload_row = insert_chat_upload(
             chat_id=chat_id,
             file_url=file_url,
             file_type=file.content_type,
         )
-        logger.info(f"Upload registered - upload_id: {upload_row['upload_id']}, status: {upload_row['extraction_status']}")
+        upload_id = str(upload_row["upload_id"])
+        logger.info(f"Upload registered - upload_id: {upload_id}")
 
     except ClientError as e:
         logger.error(f"S3 error during direct upload: {e}")
@@ -331,13 +338,125 @@ async def upload_file_direct(chat_id: str, file: UploadFile = File(...)):
         logger.error(f"Upload error: {exc}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Upload error: {exc}")
 
+    # ── Auto-trigger extraction pipeline immediately after upload ────────────
+    try:
+        logger.info(f"Auto-triggering extraction for upload_id: {upload_id}")
+        extraction_results = process_chat_uploads(chat_id)
+        logger.info(f"Extraction complete - {len(extraction_results)} file(s) processed")
+    except Exception as exc:
+        logger.error(f"Extraction error after upload: {exc}", exc_info=True)
+        # Upload succeeded; extraction failure is non-fatal here — return partial info
+        return {
+            "upload_id":         upload_id,
+            "chat_id":           str(upload_row["chat_id"]),
+            "fileUrl":           file_url,
+            "file_type":         file.content_type,
+            "status":            "upload_complete_extraction_failed",
+            "extraction_error":  str(exc),
+            "uploaded_at":       upload_row["uploaded_at"].isoformat() if upload_row["uploaded_at"] else None,
+        }
+
+    # Find this upload's result in the returned list
+    this_result = next(
+        (r for r in extraction_results if str(r["upload_id"]) == upload_id),
+        None,
+    )
+
     return {
-        "upload_id":         str(upload_row["upload_id"]),
-        "chat_id":           str(upload_row["chat_id"]),
-        "fileUrl":           file_url,
-        "file_type":         file.content_type,
-        "extraction_status": upload_row["extraction_status"],
-        "uploaded_at":       upload_row["uploaded_at"].isoformat() if upload_row["uploaded_at"] else None,
+        "upload_id":          upload_id,
+        "chat_id":            str(upload_row["chat_id"]),
+        "fileUrl":            file_url,
+        "file_type":          file.content_type,
+        "status":             "extraction_complete",
+        "extraction_result":  this_result["result"] if this_result else None,
+        "uploaded_at":        upload_row["uploaded_at"].isoformat() if upload_row["uploaded_at"] else None,
+    }
+
+
+# ─── YouTube URL upload ───────────────────────────────────────────────────
+
+class YouTubeUploadRequest(BaseModel):
+    youtube_url: str   # Full YouTube URL, e.g. "https://www.youtube.com/watch?v=..."
+
+
+@app.post("/upload-youtube/{chat_id}", status_code=201)
+def upload_youtube(chat_id: str, body: YouTubeUploadRequest):
+    """
+    Register a YouTube URL for a chat and immediately extract travel information
+    from the video using Gemini (gemini-3-flash-preview via FileData).
+
+    Flow:
+      1. Validate chat_id and YouTube URL.
+      2. Insert a row into chat_uploads with file_type='video/youtube' and
+         the YouTube URL as file_url.
+      3. Immediately run the analyser pipeline (synchronous) — no separate
+         /process-uploads call required.
+      4. Return status="extraction_complete" along with the extracted data.
+
+    Args:
+        chat_id           : UUID of the chat this video belongs to.
+        body.youtube_url  : Full YouTube URL.
+
+    Returns:
+        upload_id, youtube_url, status, extraction_result
+    """
+    logger.info(f"POST /upload-youtube/{chat_id} - url: {body.youtube_url}")
+
+    # Basic URL validation
+    yt_url = body.youtube_url.strip()
+    if not yt_url.startswith(("https://www.youtube.com/", "https://youtu.be/", "http://www.youtube.com/", "http://youtu.be/", "https://youtube.com/")):
+        raise HTTPException(
+            status_code=422,
+            detail="Provide a valid YouTube URL (https://www.youtube.com/watch?v=... or https://youtu.be/...)",
+        )
+
+    chat = get_chat_by_id(chat_id)
+    if not chat:
+        raise HTTPException(status_code=404, detail=f"No chat found with chat_id '{chat_id}'.")
+
+    # Register the YouTube URL in chat_uploads using a special MIME type
+    try:
+        logger.info(f"Inserting YouTube upload row for chat_id: {chat_id}")
+        upload_row = insert_chat_upload(
+            chat_id=chat_id,
+            file_url=yt_url,
+            file_type="video/youtube",
+        )
+        upload_id = str(upload_row["upload_id"])
+        logger.info(f"YouTube upload registered - upload_id: {upload_id}")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+    except Exception as exc:
+        logger.error(f"DB error registering YouTube upload: {exc}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"DB error: {exc}")
+
+    # ── Immediately run extraction ───────────────────────────────────────
+    try:
+        logger.info(f"Running YouTube extraction for upload_id: {upload_id}")
+        extraction_results = process_chat_uploads(chat_id)
+        logger.info(f"YouTube extraction complete - {len(extraction_results)} result(s)")
+    except Exception as exc:
+        logger.error(f"YouTube extraction error: {exc}", exc_info=True)
+        return {
+            "upload_id":        upload_id,
+            "chat_id":          chat_id,
+            "youtube_url":      yt_url,
+            "status":           "upload_complete_extraction_failed",
+            "extraction_error": str(exc),
+        }
+
+    # Find this upload's result
+    this_result = next(
+        (r for r in extraction_results if str(r["upload_id"]) == upload_id),
+        None,
+    )
+
+    return {
+        "upload_id":         upload_id,
+        "chat_id":           chat_id,
+        "youtube_url":       yt_url,
+        "status":            "extraction_complete",
+        "extraction_result": this_result["result"] if this_result else None,
     }
 
 
@@ -790,3 +909,207 @@ def setup_cancellation_schema_endpoint():
 @app.post("/booking-pricing/seed/{provider_booking_id}")
 def seed_booking_pricing_endpoint(provider_booking_id: str, body: SeedPricingRequest = SeedPricingRequest()):
     return seed_booking_pricing(provider_booking_id, overwrite=body.overwrite)
+
+
+# ── Organizations ─────────────────────────────────────────────────────────────
+
+class CreateOrganizationRequest(BaseModel):
+    name: str
+    brand_guidelines: str | None = None
+
+
+class UpdateBrandGuidelinesRequest(BaseModel):
+    brand_guidelines: str
+
+
+@app.post("/organizations", status_code=201)
+def create_organization_route(body: CreateOrganizationRequest):
+    """
+    Create a new organization.
+
+    Returns the new organization row including org_id.
+    brand_guidelines can be set at creation or updated later via PUT.
+    """
+    logger.info(f"POST /organizations - name: {body.name}")
+    try:
+        org = create_organization(name=body.name, brand_guidelines=body.brand_guidelines)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+    except Exception as exc:
+        logger.error(f"create_organization error: {exc}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"DB error: {exc}")
+
+    return {
+        "org_id":           str(org["org_id"]),
+        "name":             org["name"],
+        "brand_guidelines": org["brand_guidelines"],
+        "created_at":       org["created_at"].isoformat() if org["created_at"] else None,
+        "updated_at":       org["updated_at"].isoformat() if org["updated_at"] else None,
+    }
+
+
+@app.get("/organizations/{org_id}")
+def get_organization_route(org_id: str):
+    """Return an organization row by org_id."""
+    logger.debug(f"GET /organizations/{org_id}")
+    org = get_organization_by_id(org_id)
+    if not org:
+        raise HTTPException(status_code=404, detail=f"No organization found with org_id '{org_id}'.")
+    return {
+        "org_id":           str(org["org_id"]),
+        "name":             org["name"],
+        "brand_guidelines": org["brand_guidelines"],
+        "created_at":       org["created_at"].isoformat() if org["created_at"] else None,
+        "updated_at":       org["updated_at"].isoformat() if org["updated_at"] else None,
+    }
+
+
+@app.get("/organizations/{org_id}/brand-guidelines")
+def get_brand_guidelines_route(org_id: str):
+    """
+    Fetch the brand_guidelines string for an organization.
+
+    This is the content injected into agent prompts to enforce brand voice.
+    Returns 404 if the org does not exist, 204 if guidelines are not yet set.
+    """
+    logger.info(f"GET /organizations/{org_id}/brand-guidelines")
+    org = get_organization_by_id(org_id)
+    if not org:
+        raise HTTPException(status_code=404, detail=f"No organization found with org_id '{org_id}'.")
+
+    guidelines = org.get("brand_guidelines")
+    return {
+        "org_id":           org_id,
+        "brand_guidelines": guidelines,
+        "is_set":           bool(guidelines and guidelines.strip()),
+    }
+
+
+@app.put("/organizations/{org_id}/brand-guidelines")
+def update_brand_guidelines_route(org_id: str, body: UpdateBrandGuidelinesRequest):
+    """
+    Set or replace the brand_guidelines for an organization.
+
+    All agents belonging to this organization automatically inherit
+    the updated guidelines — no per-agent update needed.
+
+    Returns the updated organization row.
+    """
+    logger.info(f"PUT /organizations/{org_id}/brand-guidelines")
+    if not body.brand_guidelines.strip():
+        raise HTTPException(status_code=422, detail="brand_guidelines must not be empty.")
+
+    try:
+        updated = update_brand_guidelines(org_id=org_id, brand_guidelines=body.brand_guidelines)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        logger.error(f"update_brand_guidelines error: {exc}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"DB error: {exc}")
+
+    return {
+        "org_id":           str(updated["org_id"]),
+        "name":             updated["name"],
+        "brand_guidelines": updated["brand_guidelines"],
+        "updated_at":       updated["updated_at"].isoformat() if updated["updated_at"] else None,
+    }
+
+
+# ── Agents ────────────────────────────────────────────────────────────────────
+
+class CreateAgentRequest(BaseModel):
+    name: str
+    email: str | None = None
+
+
+@app.post("/organizations/{org_id}/agents", status_code=201)
+def create_agent_route(org_id: str, body: CreateAgentRequest):
+    """
+    Create a new agent (TBO travel consultant) under an organization.
+
+    The agent inherits the organization's brand_guidelines automatically —
+    no extra setup needed.
+
+    Returns the new agent row.
+    """
+    logger.info(f"POST /organizations/{org_id}/agents - name: {body.name}")
+
+    # Verify org exists first
+    org = get_organization_by_id(org_id)
+    if not org:
+        raise HTTPException(status_code=404, detail=f"No organization found with org_id '{org_id}'.")
+
+    try:
+        agent = create_agent(org_id=org_id, name=body.name, email=body.email)
+    except Exception as exc:
+        logger.error(f"create_agent error: {exc}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"DB error: {exc}")
+
+    return {
+        "agent_id":   str(agent["agent_id"]),
+        "org_id":     str(agent["org_id"]),
+        "name":       agent["name"],
+        "email":      agent["email"],
+        "created_at": agent["created_at"].isoformat() if agent["created_at"] else None,
+    }
+
+
+@app.get("/organizations/{org_id}/agents")
+def list_agents_route(org_id: str):
+    """
+    List all agents belonging to an organization.
+
+    Each agent row includes the shared brand_guidelines from the org.
+    """
+    logger.debug(f"GET /organizations/{org_id}/agents")
+
+    org = get_organization_by_id(org_id)
+    if not org:
+        raise HTTPException(status_code=404, detail=f"No organization found with org_id '{org_id}'.")
+
+    try:
+        agents = get_agents_by_org(org_id)
+    except Exception as exc:
+        logger.error(f"get_agents_by_org error: {exc}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"DB error: {exc}")
+
+    return {
+        "org_id":     org_id,
+        "org_name":   org["name"],
+        "agent_count": len(agents),
+        "agents": [
+            {
+                "agent_id":         str(a["agent_id"]),
+                "name":             a["name"],
+                "email":            a["email"],
+                "brand_guidelines": a["brand_guidelines"],
+                "created_at":       a["created_at"].isoformat() if a["created_at"] else None,
+            }
+            for a in agents
+        ],
+    }
+
+
+@app.get("/agents/{agent_id}")
+def get_agent_route(agent_id: str):
+    """
+    Fetch a single agent by agent_id.
+
+    Response includes the agent's organization name and brand_guidelines,
+    so callers have everything needed to bootstrap an agent session.
+    """
+    logger.debug(f"GET /agents/{agent_id}")
+    agent = get_agent_by_id(agent_id)
+    if not agent:
+        raise HTTPException(status_code=404, detail=f"No agent found with agent_id '{agent_id}'.")
+
+    return {
+        "agent_id":         str(agent["agent_id"]),
+        "org_id":           str(agent["org_id"]),
+        "org_name":         agent["org_name"],
+        "name":             agent["name"],
+        "email":            agent["email"],
+        "brand_guidelines": agent["brand_guidelines"],
+        "created_at":       agent["created_at"].isoformat() if agent["created_at"] else None,
+        "updated_at":       agent["updated_at"].isoformat() if agent["updated_at"] else None,
+    }

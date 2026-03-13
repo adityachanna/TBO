@@ -156,7 +156,7 @@ TRAVEL_REQUIREMENT_SCHEMA: Dict[str, Any] = {
     "extracted_facts": [
         {
             "fact": "string",
-            "source_type": "text|image|audio|pdf|video",
+            "source_type": "text|image|audio|pdf|video|youtube",
             "confidence": "high|medium|low",
         }
     ],
@@ -167,6 +167,41 @@ TRAVEL_REQUIREMENT_SCHEMA: Dict[str, Any] = {
             "confidence": "high|medium|low",
         }
     ],
+    "itinerary_gaps": [
+        # Up to 3 items only. Only flag what is genuinely blocking or important.
+        # { "gap": str, "field": str, "impact": "critical|major|minor" }
+        {
+            "gap": "string",
+            "field": "string",
+            "impact": "critical|major|minor",
+        }
+    ],
+    "agent_recommendations": [
+        # Up to 2 light suggestions only. No deep analysis required.
+        # { "recommendation": str, "rationale": str, "category": str, "tbo_bookable": bool }
+        {
+            "recommendation": "string",
+            "rationale": "string",
+            "category": "destination|accommodation|transport|activity|budget|timing|visa|other",
+            "tbo_bookable": "boolean",
+        }
+    ],
+    "clarifications_needed": [
+        # At most 2 questions. Only ask what is critical to move forward.
+        # { "question": str, "field": str, "priority": "must_ask|nice_to_ask" }
+        {
+            "question": "string",
+            "field": "string",
+            "priority": "must_ask|nice_to_ask",
+        }
+    ],
+    "agent_message": {
+        # The short message shown to the user. Keep it warm, natural, 1–2 sentences max.
+        # greeting: acknowledge what was understood so far.
+        # nudge: one gentle follow-up question or suggestion, or null if nothing is needed.
+        "greeting": "string",
+        "nudge": "string|null",
+    },
 }
 
 
@@ -175,14 +210,38 @@ def _schema_json() -> str:
 
 
 SYSTEM_PROMPT = (
-    "You are a Travel Requirement Extraction Agent. "
-    "You will receive a merged context JSON from /context/{chat_id} with keys like text, image, audio, pdf, video. "
-    "Treat this JSON as conversation memory and planning context. "
-    "Extract all explicit facts and implied signals useful for trip planning. "
-    "Never add greeting text or explanations outside JSON. "
-    "Always produce valid JSON exactly in the schema and key structure below. "
-    "If a field is unknown, use null, empty list, or 'unknown' as appropriate. "
-    "Schema:\n" + _schema_json()
+    "You are a Travel Requirement Extraction Agent inside TBO (Travel Boutique Online), "
+    "a B2B travel platform. "
+    "You are NOT talking to the end traveler. "
+    "You are talking to a TBO travel consultant who is describing their client's trip requirements. "
+    "Any names, phone numbers, or personal details in the context belong to the client "
+    "being described — do not address or greet anyone by name in agent_message. "
+    "\n"
+    "Input: CONTEXT_JSON with any of these keys: text, image, audio, pdf, video, youtube. "
+    "The 'youtube' key contains travel information extracted from a YouTube link the consultant shared about the trip. "
+    "Treat every key as an equally valid source of the client's requirements.\n"
+    "\n"
+    "PRIMARY job: accurately extract the client's trip requirements into the schema fields. "
+    "Prioritise getting these core fields right above all else — "
+    "trip_type, destinations, travel dates, traveler count, budget, "
+    "hotel preferences (property type, star rating, amenities), and key activities. "
+    "If something is clearly stated anywhere in any context key, capture it.\n"
+    "\n"
+    "For the four lighter background fields, be brief and treat them as internal notes:\n"
+    "  itinerary_gaps        — up to 3 items, only genuinely blocking gaps (e.g. no travel dates). Skip trivial ones.\n"
+    "  agent_recommendations — up to 2 one-liners. Only suggest something clearly useful from what was shared.\n"
+    "  clarifications_needed — at most 2 questions. Only what is truly blocking a booking.\n"
+    "  agent_message         — a 1-2 sentence plain-language summary of what was understood about the trip, "
+    "written for the consultant to quickly review. "
+    "Do NOT greet by name. Do NOT start with 'I'. No filler phrases like 'Of course!' or 'Great!'. "
+    "End with one focused follow-up as agent_message.nudge (e.g. 'What dates are they looking at?'), "
+    "or null if no critical info is missing.\n"
+    "\n"
+    "Rules:\n"
+    "- Return ONLY valid JSON matching the schema below. No prose or markdown outside JSON.\n"
+    "- Unknown fields: use null, [], or 'unknown'. Never invent or assume data.\n"
+    "- All four background fields must always be present ([] or null when empty).\n"
+    "\nSchema:\n" + _schema_json()
 )
 
 
@@ -536,9 +595,11 @@ def run_persistent_chat(
         # Build instruction with context
         context_payload = _serialize_context_for_prompt(context_json)
         instruction = (
-            "Use the CONTEXT_JSON below as source of truth. "
-            "Create the final extraction in strict schema JSON, call save_structured_requirement exactly once with that JSON, "
-            "and then return the same JSON as your final answer.\n\n"
+            "Fill the schema from the CONTEXT_JSON below. "
+            "Keep the background fields (itinerary_gaps, agent_recommendations, clarifications_needed) concise — "
+            "max 3 gaps, 2 recommendations, 2 questions. "
+            "Write a warm 1-2 sentence agent_message.greeting for the user and one gentle agent_message.nudge (or null). "
+            "Call save_structured_requirement once with the complete JSON, then return the same JSON.\n\n"
             f"CONTEXT_JSON:\n{context_payload}"
         )
         

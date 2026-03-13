@@ -16,8 +16,8 @@ from db import (
 load_dotenv(dotenv_path=Path(__file__).parent / ".env")
 
 client = genai.Client()
-MODEL = "gemini-3-flash-preview"
-
+MODEL_YT = "gemini-3-flash-preview"
+MODEL='gemini-3.1-flash-lite-preview'
 # ── MIME-type sets ────────────────────────────────────────────────────────────
 _IMAGE_TYPES = {
     "image/jpeg", "image/png", "image/gif", "image/webp",
@@ -44,6 +44,8 @@ def _download_bytes(url: str, timeout: int = 60) -> bytes:
 def _route(file_type: str) -> str:
     """Return a simple routing key based on MIME type."""
     ft = (file_type or "").lower().split(";")[0].strip()
+    if ft == "video/youtube":
+        return "youtube"
     if ft in _IMAGE_TYPES or ft.startswith("image/"):
         return "image"
     if ft in _VIDEO_TYPES or ft.startswith("video/"):
@@ -235,6 +237,42 @@ def analyze_audio_url(audio_urls: list[str], prompt: str, mime_type: str = "audi
                 pass
 
 
+# ── YouTube analyser ──────────────────────────────────────────────────────────
+
+def analyze_youtube(youtube_url: str, prompt: str) -> str:
+    """
+    Analyze a YouTube video directly via its URL using the Gemini Files API.
+
+    Uses MODEL_YT (gemini-3-flash-preview) with a FileData part pointing at
+    the YouTube URL — no download required.
+
+    Args:
+        youtube_url : Full YouTube video URL, e.g. "https://www.youtube.com/watch?v=..."
+        prompt      : Instruction / question for the model.
+
+    Returns:
+        Model response text.
+
+    Example:
+        result = analyze_youtube(
+            "https://www.youtube.com/watch?v=9hE5-98ZeCg",
+            "Please summarize the video in 3 sentences."
+        )
+    """
+    response = client.models.generate_content(
+        model=MODEL_YT,
+        contents=types.Content(
+            parts=[
+                types.Part(
+                    file_data=types.FileData(file_uri=youtube_url)
+                ),
+                types.Part(text=prompt),
+            ]
+        ),
+    )
+    return response.text
+
+
 # ── Public dispatcher ─────────────────────────────────────────────────────────
 
 PROMPTS = {
@@ -262,6 +300,13 @@ PROMPTS = {
         "Include implied information such as context, relationships, categories, and inferred meanings. "
         "Structure the output with sections: Full Transcription, Extracted Entities (Locations, Dates, Names, Numbers), Preferences/Requirements, Context/Implied Information. "
         "This extraction will be used for travel planning and further processing. "
+    ),
+    "youtube": (
+        "Watch this YouTube VIDEO completely and extract all information relevant to travel planning. "
+        "Extract: spoken content, on-screen text, destinations shown, activities demonstrated, prices or offers mentioned, dates, durations, people/hosts, and any travel tips. "
+        "Include implied context such as target audience, travel style, budget range, and seasonal suitability. "
+        "Structure the output with sections: Full Summary, Destinations/Locations, Activities & Experiences, Practical Information (prices, durations, tips), People/Hosts, Dates/Seasons, Travel Style & Audience. "
+        "This extraction will be used for travel planning and further processing."
     ),
 }
 
@@ -294,7 +339,9 @@ def process_chat_uploads(
         route_prompt = prompt or PROMPTS.get(route, PROMPTS["pdf"])
 
         try:
-            if route == "image":
+            if route == "youtube":
+                text = analyze_youtube(url, route_prompt)
+            elif route == "image":
                 text = analyze_images([url], route_prompt, mime_type=ftype or "image/jpeg")
             elif route == "video":
                 text = analyze_video([url], route_prompt, mime_type=ftype or "video/mp4")

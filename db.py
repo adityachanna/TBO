@@ -53,6 +53,8 @@ _PDF_TYPES = {"application/pdf"}
 
 def _route(file_type: str) -> str:
     ft = (file_type or "").lower().split(";")[0].strip()
+    if ft == "video/youtube":          # YouTube URLs — keep separate from regular video
+        return "youtube"
     if ft in _IMAGE_TYPES or ft.startswith("image/"):
         return "image"
     if ft in _VIDEO_TYPES or ft.startswith("video/"):
@@ -537,3 +539,167 @@ def update_upload_result(
         conn.commit()
 
 
+# ── Organizations ─────────────────────────────────────────────────────────────
+
+def create_organization(name: str, brand_guidelines: str | None = None) -> dict:
+    """
+    Insert a new row into public.organizations.
+
+    Returns the newly created row as a dict with:
+        org_id, name, brand_guidelines, created_at, updated_at
+    """
+    with get_db_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                INSERT INTO public.organizations (name, brand_guidelines)
+                VALUES (%s, %s)
+                RETURNING org_id, name, brand_guidelines, created_at, updated_at
+                """,
+                (name, brand_guidelines),
+            )
+            row = cur.fetchone()
+        conn.commit()
+    return dict(row)
+
+
+def get_organization_by_id(org_id: str) -> dict | None:
+    """Return an organization row by UUID, or None if not found."""
+    with get_db_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT org_id, name, brand_guidelines, created_at, updated_at
+                FROM public.organizations
+                WHERE org_id = %s
+                """,
+                (org_id,),
+            )
+            row = cur.fetchone()
+    return dict(row) if row else None
+
+
+def get_brand_guidelines(org_id: str) -> str | None:
+    """
+    Return organizations.brand_guidelines for org_id, or None if not found / empty.
+
+    This is the primary read path injected into agent prompts.
+    """
+    with get_db_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT brand_guidelines
+                FROM public.organizations
+                WHERE org_id = %s
+                """,
+                (org_id,),
+            )
+            row = cur.fetchone()
+
+    if not row:
+        return None
+    value = row.get("brand_guidelines")
+    return str(value).strip() or None if value is not None else None
+
+
+def update_brand_guidelines(org_id: str, brand_guidelines: str) -> dict:
+    """
+    Update organizations.brand_guidelines for org_id.
+
+    Returns the updated row.
+    Raises RuntimeError if org_id not found.
+    """
+    with get_db_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                UPDATE public.organizations
+                SET brand_guidelines = %s,
+                    updated_at       = %s
+                WHERE org_id = %s
+                RETURNING org_id, name, brand_guidelines, updated_at
+                """,
+                (brand_guidelines, datetime.now(timezone.utc), org_id),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise RuntimeError(f"No organization found for org_id '{org_id}'.")
+        conn.commit()
+    return dict(row)
+
+
+# ── Agents ────────────────────────────────────────────────────────────────────
+
+def create_agent(org_id: str, name: str, email: str | None = None) -> dict:
+    """
+    Insert a new agent into public.agents, linked to an existing organization.
+
+    Returns the newly created row as a dict with:
+        agent_id, org_id, name, email, created_at, updated_at
+    """
+    with get_db_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                INSERT INTO public.agents (org_id, name, email)
+                VALUES (%s, %s, %s)
+                RETURNING agent_id, org_id, name, email, created_at, updated_at
+                """,
+                (org_id, name, email),
+            )
+            row = cur.fetchone()
+        conn.commit()
+    return dict(row)
+
+
+def get_agent_by_id(agent_id: str) -> dict | None:
+    """Return an agent row by UUID (with brand_guidelines from its org), or None."""
+    with get_db_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT
+                    a.agent_id,
+                    a.org_id,
+                    a.name,
+                    a.email,
+                    a.created_at,
+                    a.updated_at,
+                    o.name            AS org_name,
+                    o.brand_guidelines
+                FROM public.agents        a
+                JOIN public.organizations o USING (org_id)
+                WHERE a.agent_id = %s
+                """,
+                (agent_id,),
+            )
+            row = cur.fetchone()
+    return dict(row) if row else None
+
+
+def get_agents_by_org(org_id: str) -> list[dict]:
+    """
+    Return all agents belonging to org_id, ordered by creation date.
+    Each row includes the org's brand_guidelines for convenience.
+    """
+    with get_db_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT
+                    a.agent_id,
+                    a.org_id,
+                    a.name,
+                    a.email,
+                    a.created_at,
+                    a.updated_at,
+                    o.brand_guidelines
+                FROM public.agents        a
+                JOIN public.organizations o USING (org_id)
+                WHERE a.org_id = %s
+                ORDER BY a.created_at ASC
+                """,
+                (org_id,),
+            )
+            return [dict(r) for r in cur.fetchall()]
