@@ -56,8 +56,20 @@ logger.info(f".env path: {env_path}")
 logger.info(f".env exists: {env_path.exists()}")
 logger.info(f"load_dotenv() result: {loaded}")
 
-app = FastAPI()
+from contextlib import asynccontextmanager
+from telegram_models import Base
+from telegram_db import engine
+from telegram_router import router as telegram_router
 
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Create DB tables on startup."""
+    Base.metadata.create_all(bind=engine)
+    logger.info("✅ Telegram Database tables created in Neon DB.")
+    yield
+
+app = FastAPI(lifespan=lifespan)
+app.include_router(telegram_router)
 # Create S3-compatible client. If access keys are not provided in env vars,
 # boto3 will use its normal credential resolution chain (env, shared creds, IAM).
 logger.info("Initializing S3 client...")

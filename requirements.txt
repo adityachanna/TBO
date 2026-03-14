@@ -14,3 +14,6 @@ httpx
 pytest
 typing-extensions
 google-genai
+langgraph
+openai
+requests
