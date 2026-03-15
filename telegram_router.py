@@ -28,6 +28,7 @@ GET  /health                               ← Health check
 
 import logging
 import os
+import base64
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Optional
@@ -46,8 +47,10 @@ from telegram_service import (
     get_file_url,
     get_webhook_info,
     send_chat_action,
+    send_document,
     send_message,
     set_webhook,
+    upload_pdf_bytes,
 )
 
 # ---------------------------------------------------------------------------
@@ -79,8 +82,12 @@ def get_db():
 # Pydantic schemas
 # ---------------------------------------------------------------------------
 class SendMessageRequest(BaseModel):
-    text: str
+    text: Optional[str] = None
+    document_url: Optional[str] = None
+    pdf_base64: Optional[str] = None
+    filename: Optional[str] = None
     parse_mode: Optional[str] = "HTML"
+    caption: Optional[str] = None
 
 
 class SimulateRequest(BaseModel):
@@ -548,17 +555,44 @@ def send_to_chat(
     if chat.is_blocked:
         raise HTTPException(status_code=403, detail="This chat is blocked")
 
-    result = send_message(chat.telegram_chat_id, body.text, parse_mode=body.parse_mode or "HTML")
-    if not result.get("ok"):
-        raise HTTPException(status_code=502, detail=f"Telegram API error: {result}")
+    document_url = body.document_url
+    if body.pdf_base64:
+        try:
+            pdf_bytes = base64.b64decode(body.pdf_base64, validate=True)
+            document_url = upload_pdf_bytes(pdf_bytes, filename=body.filename)
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"Invalid or upload-failed pdf_base64: {e}")
 
-    msg = _save_message(db, chat.telegram_chat_id, None, "bot", "text", body.text)
-    return {
-        "status":           "sent",
-        "to_chat_id":       chat.telegram_chat_id,
-        "telegram_response": result,
-        "saved_message_id": msg.id,
-    }
+    if document_url:
+        result = send_document(chat.telegram_chat_id, document_url, caption=body.caption or "")
+        if not result.get("ok"):
+            raise HTTPException(status_code=502, detail=f"Telegram API error: {result}")
+        msg = _save_message(db, chat.telegram_chat_id, None, "bot", "document", body.caption or "[document]", file_url=document_url)
+        return {
+            "status":           "sent",
+            "to_chat_id":       chat.telegram_chat_id,
+            "message_type":     "document",
+            "document_url":     document_url,
+            "telegram_response": result,
+            "saved_message_id": msg.id,
+        }
+    
+    # Send text message
+    elif body.text:
+        result = send_message(chat.telegram_chat_id, body.text, parse_mode=body.parse_mode or "HTML")
+        if not result.get("ok"):
+            raise HTTPException(status_code=502, detail=f"Telegram API error: {result}")
+        msg = _save_message(db, chat.telegram_chat_id, None, "bot", "text", body.text)
+        return {
+            "status":           "sent",
+            "to_chat_id":       chat.telegram_chat_id,
+            "message_type":     "text",
+            "telegram_response": result,
+            "saved_message_id": msg.id,
+        }
+    
+    else:
+        raise HTTPException(status_code=400, detail="Provide one of: 'text', 'document_url', or 'pdf_base64'")
 
 
 @router.delete("/chats/{id_or_username}", tags=["Chats"])

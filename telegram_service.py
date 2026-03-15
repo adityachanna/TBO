@@ -4,13 +4,28 @@ telegram_service.py
 Helpers for calling the Telegram Bot API.
 """
 import os
+import uuid
 import httpx
+import boto3
 from dotenv import load_dotenv
+from botocore.exceptions import ClientError, NoCredentialsError
 
 load_dotenv()
 
 TOKEN: str = os.getenv("TELEGRAM_BOT_TOKEN", "")
 BASE_URL: str = f"https://api.telegram.org/bot{TOKEN}"
+BUCKET: str = os.getenv("BUCKET_NAME", "")
+PUBLIC_URL: str = os.getenv("PUBLIC_URL", "")
+
+
+def _get_s3_client():
+    return boto3.client(
+        "s3",
+        endpoint_url=os.getenv("S3_API"),
+        aws_access_key_id=os.getenv("CLOUDFARE_ACCESS"),
+        aws_secret_access_key=os.getenv("CLOUDFARE_SECRET_ACCESS"),
+        region_name=os.getenv("S3_REGION", ""),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -39,6 +54,30 @@ def send_document(chat_id: str | int, document_url: str, caption: str = "") -> d
     payload = {"chat_id": chat_id, "document": document_url, "caption": caption}
     r = httpx.post(url, json=payload, timeout=10)
     return r.json()
+
+
+def upload_pdf_bytes(pdf_bytes: bytes, filename: str | None = None) -> str:
+    if not BUCKET or not PUBLIC_URL:
+        raise RuntimeError("Bucket or PUBLIC_URL not configured")
+
+    key = filename or f"{uuid.uuid4()}.pdf"
+    if not key.lower().endswith(".pdf"):
+        key = f"{key}.pdf"
+
+    s3 = _get_s3_client()
+    try:
+        s3.put_object(
+            Bucket=BUCKET,
+            Key=key,
+            Body=pdf_bytes,
+            ContentType="application/pdf",
+        )
+    except NoCredentialsError as exc:
+        raise RuntimeError("Unable to locate S3 credentials") from exc
+    except ClientError as exc:
+        raise RuntimeError(f"S3 client error: {exc}") from exc
+
+    return f"{PUBLIC_URL.rstrip('/')}/{key}"
 
 
 def send_chat_action(chat_id: str | int, action: str = "typing") -> dict:
