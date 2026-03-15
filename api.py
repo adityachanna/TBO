@@ -29,6 +29,7 @@ from db import (
     get_chat_by_id,
     create_chat,
     insert_chat_upload,
+    get_users_by_telegram_ids,
     # organizations
     create_organization,
     get_organization_by_id,
@@ -41,6 +42,8 @@ from db import (
 )
 from agent import run_persistent_chat
 from update_persona import generate_persona_markdown
+from telegram_service import send_message
+from telegram_promo import build_travel_promo_message
 
 # Configure logging
 logging.basicConfig(
@@ -620,6 +623,11 @@ class SeedPricingRequest(BaseModel):
     overwrite: bool = False
 
 
+class NotifyByCategoriesRequest(BaseModel):
+    telegram_ids: list[int]
+    extra_prompt: str | None = None
+
+
 @app.post("/chat/{chat_id}", status_code=200)
 def chat_message(chat_id: str, body: ChatMessageRequest):
     """
@@ -861,6 +869,68 @@ def list_uploads(chat_id: str):
         raise HTTPException(status_code=500, detail=str(exc))
     
     return {"chat_id": chat_id, "uploads": rows}
+
+
+@app.post("/telegram/notify-by-categories", status_code=200)
+def telegram_notify_by_categories(body: NotifyByCategoriesRequest):
+    """
+    Send a travel promotion message to a list of Telegram users.
+
+    The message is generated using each user's stored categories and
+    the current day/time in India (IST). If extra_prompt is provided,
+    it is added as guidance to the LLM.
+    """
+    if not body.telegram_ids:
+        raise HTTPException(status_code=422, detail="Provide at least one telegram_id.")
+
+    users = get_users_by_telegram_ids(body.telegram_ids)
+    users_by_tg = {u.get("telegram_user_id"): u for u in users}
+
+    results: list[dict] = []
+    missing_ids: list[int] = []
+
+    for telegram_id in body.telegram_ids:
+        user = users_by_tg.get(telegram_id)
+        if not user:
+            missing_ids.append(telegram_id)
+            continue
+
+        categories = {
+            "budget_segment": user.get("budget_segment"),
+            "travel_style": user.get("travel_style"),
+            "trip_duration": user.get("trip_duration"),
+            "past_destination": user.get("past_destination"),
+        }
+
+        try:
+            message = build_travel_promo_message(
+                categories=categories,
+                extra_prompt=body.extra_prompt,
+            )
+            send_result = send_message(telegram_id, message)
+            results.append(
+                {
+                    "telegram_id": telegram_id,
+                    "status": "sent" if send_result.get("ok") else "failed",
+                    "telegram_response": send_result,
+                }
+            )
+        except Exception as exc:
+            logger.error("Failed to send promo to telegram_id=%s: %s", telegram_id, exc, exc_info=True)
+            results.append(
+                {
+                    "telegram_id": telegram_id,
+                    "status": "error",
+                    "error": str(exc),
+                }
+            )
+
+    return {
+        "requested": len(body.telegram_ids),
+        "sent": len([r for r in results if r.get("status") == "sent"]),
+        "missing_ids": missing_ids,
+        "results": results,
+    }
 
 
 @app.post("/disrupt-random")

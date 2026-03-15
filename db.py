@@ -331,7 +331,8 @@ def get_user_by_id(user_id: str) -> dict | None:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(
                 """
-                SELECT user_id, phone_number, name, email, user_persona, created_at
+                SELECT user_id, phone_number, name, email, user_persona, 
+                       budget_segment, travel_style, trip_duration, past_destination, created_at
                 FROM   public.users
                 WHERE  user_id = %s
                 """,
@@ -347,7 +348,8 @@ def get_user_by_phone(phone_number: str) -> dict | None:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(
                 """
-                SELECT user_id, phone_number, name, email, user_persona, created_at
+                SELECT user_id, phone_number, name, email, user_persona, 
+                       budget_segment, travel_style, trip_duration, past_destination, created_at
                 FROM   public.users
                 WHERE  phone_number = %s
                 """,
@@ -355,6 +357,27 @@ def get_user_by_phone(phone_number: str) -> dict | None:
             )
             row = cur.fetchone()
             return dict(row) if row else None
+
+
+def get_users_by_telegram_ids(telegram_user_ids: list[int]) -> list[dict]:
+    """Return user rows for a list of telegram_user_id values."""
+    if not telegram_user_ids:
+        return []
+
+    with get_db_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT user_id, phone_number, name, email, user_persona,
+                       telegram_user_id, budget_segment, travel_style,
+                       trip_duration, past_destination, created_at
+                FROM   public.users
+                WHERE  telegram_user_id = ANY(%s)
+                """,
+                (telegram_user_ids,),
+            )
+            rows = cur.fetchall()
+            return [dict(r) for r in rows]
 
 
 def get_persona(user_id: str) -> str | None:
@@ -380,17 +403,35 @@ def get_persona(user_id: str) -> str | None:
     return str(value).strip() or None
 
 
-def update_persona(user_id: str, persona_markdown: str) -> None:
-    """Persist a generated markdown persona into users.user_persona."""
+def update_persona(
+    user_id: str, 
+    persona_markdown: str,
+    budget_segment: str | None = None,
+    travel_style: str | None = None,
+    trip_duration: str | None = None,
+    past_destination: str | None = None
+) -> None:
+    """Persist a generated markdown persona and segmentations into users."""
     with get_db_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
                 UPDATE public.users
-                SET user_persona = %s
+                SET user_persona = %s,
+                    budget_segment = COALESCE(%s, budget_segment),
+                    travel_style = COALESCE(%s, travel_style),
+                    trip_duration = COALESCE(%s, trip_duration),
+                    past_destination = COALESCE(%s, past_destination)
                 WHERE user_id = %s
                 """,
-                (persona_markdown, user_id),
+                (
+                    persona_markdown,
+                    budget_segment,
+                    travel_style,
+                    trip_duration,
+                    past_destination,
+                    user_id
+                ),
             )
             if cur.rowcount == 0:
                 raise RuntimeError(f"No user found for user_id '{user_id}' while updating persona.")
